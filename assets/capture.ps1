@@ -1,5 +1,6 @@
 # dsh-pet-look capture helper: reports the foreground window and, unless -OutFile
-# is omitted, writes a downscaled JPEG of that window's monitor.
+# is omitted, writes a downscaled JPEG of that window's own rectangle (falling back
+# to its whole monitor when the rectangle cannot be trusted, e.g. minimized or maximized oddities).
 # ASCII-only source so Windows PowerShell 5.1 reads it correctly in any code page.
 param(
   [Parameter(Mandatory = $true)][string]$InfoFile,
@@ -9,7 +10,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$result = @{ ok = $false; app = ''; title = ''; width = 0; height = 0; error = $null }
+$result = @{ ok = $false; app = ''; title = ''; width = 0; height = 0; cropped = $false; error = $null }
 
 function Write-Info($value) {
   $json = $value | ConvertTo-Json -Compress -Depth 4
@@ -25,10 +26,15 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class PetLookWin32 {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out RECT value, int size);
   [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
   [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder name, ref uint size);
   [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
@@ -71,11 +77,54 @@ public static class PetLookWin32 {
   $result.app = Get-ProcessName -procId $procId
 
   if ($OutFile -ne '') {
-    $screen = [System.Windows.Forms.Screen]::FromHandle($hwnd)
-    $bounds = $screen.Bounds
-    if ($bounds.Width -le 0 -or $bounds.Height -le 0) { throw 'display bounds are empty' }
+    if ([PetLookWin32]::IsIconic($hwnd)) {
+      $result.error = 'foreground window is minimized'
+      Write-Info $result
+      exit 0
+    }
 
-    $bitmap = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+    # Preferred: DWM extended frame bounds, which exclude the invisible resize border
+    # and drop shadow that GetWindowRect includes on Windows 10/11.
+    $rect = New-Object PetLookWin32+RECT
+    $gotRect = $false
+    try {
+      if ([PetLookWin32]::DwmGetWindowAttribute($hwnd, 9, [ref]$rect, 16) -eq 0) { $gotRect = $true }
+    } catch { }
+    if (-not $gotRect) {
+      try { $gotRect = [PetLookWin32]::GetWindowRect($hwnd, [ref]$rect) } catch { }
+    }
+
+    $bounds = $null
+    $cropped = $false
+    if ($gotRect) {
+      $w = $rect.Right - $rect.Left
+      $h = $rect.Bottom - $rect.Top
+      # Very small windows are usually tooltips / invisible helpers; their pixels are not worth spending.
+      if ($w -ge 160 -and $h -ge 120) {
+        $bounds = @{ X = $rect.Left; Y = $rect.Top; W = $w; H = $h }
+        $cropped = $true
+      }
+    }
+    if ($null -eq $bounds) {
+      $screen = [System.Windows.Forms.Screen]::FromHandle($hwnd)
+      $sb = $screen.Bounds
+      $bounds = @{ X = $sb.X; Y = $sb.Y; W = $sb.Width; H = $sb.Height }
+    }
+    if ($bounds.W -le 0 -or $bounds.H -le 0) { throw 'display bounds are empty' }
+
+    # Clip to the monitor rectangle: a window straddling or hanging off the edge would
+    # otherwise sample desktop pixels / pure black outside the visible area.
+    $screen = [System.Windows.Forms.Screen]::FromHandle($hwnd)
+    $mon = $screen.Bounds
+    $clipL = [Math]::Max($bounds.X, $mon.X)
+    $clipT = [Math]::Max($bounds.Y, $mon.Y)
+    $clipR = [Math]::Min($bounds.X + $bounds.W, $mon.X + $mon.Width)
+    $clipB = [Math]::Min($bounds.Y + $bounds.H, $mon.Y + $mon.Height)
+    if ($clipR - $clipL -ge 80 -and $clipB - $clipT -ge 60) {
+      $bounds = @{ X = $clipL; Y = $clipT; W = ($clipR - $clipL); H = ($clipB - $clipT) }
+    }
+
+    $bitmap = New-Object System.Drawing.Bitmap($bounds.W, $bounds.H)
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
     try {
       $graphics.CopyFromScreen($bounds.X, $bounds.Y, 0, 0, $bitmap.Size)
@@ -100,6 +149,7 @@ public static class PetLookWin32 {
 
     $result.width = $target.Width
     $result.height = $target.Height
+    $result.cropped = $cropped
     $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
     $encoderParams = New-Object System.Drawing.Imaging.EncoderParameters(1)
     $encoderParams.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]$Quality)

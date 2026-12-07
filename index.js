@@ -13,7 +13,9 @@ import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 
-export const inject = ['webServer']
+// llm / agentDefaultModel 是极简通道要用的核心服务，必须声明在 inject 里，
+// 否则 DSH 的严格 getter 一读就抛（"cannot get property llm without inject"）。
+export const inject = ['webServer', 'llm', 'agentDefaultModel']
 
 const ROUTE = '/dsh-pet-look'
 const PET_SEGMENT = '/dsh-pet-7340'
@@ -33,13 +35,34 @@ const MENU_TIMEOUT_MS = 10_000
 const DEFAULT_PROMPT =
   '（你偷偷瞄了一眼我的屏幕：前台应用是 {app}，窗口标题是「{title}」，现在是 {time}）请用一句话（40 字以内）评论我正在干什么：用你平时那种口吻吐槽或感叹一句，不要提问，不要复述窗口标题。'
 
+// 极简通道的 system：只说身份与口吻，不带表情包清单、不带动作清单、不带历史。
+const DEFAULT_PERSONA =
+  '你是住在主人电脑桌面上的桌宠，说话口语化、像熟人随口一句，偶尔吐槽但不出恶言。只回一句话，不解释、不提问、不列点、不复述窗口标题。'
+
+// 极简通道的 user 提示：能省就省，控制在几十字，够模型定位情境即可。
+const DEFAULT_MINIMAL_PROMPT = '前台是 {app}，窗口标题「{title}」，现在是 {time}。一句话评论我在干嘛，30 字以内。'
+
 const DEFAULTS = Object.freeze({
   enabled: true,
   petId: 'main',
   intervalMinutes: 10,
-  sendScreenshot: true,
+  // 截图时机：never 从不发图、manual 只有手动触发才发（默认，最省）、always 每次都发
+  captureMode: 'manual',
   maxWidth: 1280,
   jpegQuality: 70,
+  // 活跃时段：只约束自动轮次，手动随时可用。start === end 视为全天
+  activeStartHour: 9,
+  activeEndHour: 23,
+  // 每日自动轮次上限，0 = 不限。手动触发不计入
+  dailyLimit: 30,
+  // 触发逻辑：'time' 到点就说；'change' 到点且前台窗口有变化才说（更省）
+  triggerRule: 'change',
+  // 同应用 + 同窗口标题就不重复调模型；超过 unchangedCooldownMinutes 再放行一次，免得一整天不吭声
+  unchangedCooldownMinutes: 120,
+  // 调用方式：minimal 自己调模型 + /broadcast 写气泡（最省）；chat 走 dsh-pet 的 /chat（带历史、表情包、动作）
+  callMode: 'minimal',
+  persona: DEFAULT_PERSONA,
+  minimalPrompt: DEFAULT_MINIMAL_PROMPT,
   rememberObservations: false,
   saveLocally: false,
   saveComment: true,
@@ -60,9 +83,27 @@ function normalizeConfig(raw) {
   if (typeof raw.enabled === 'boolean') out.enabled = raw.enabled
   if (typeof raw.petId === 'string' && raw.petId.trim() !== '') out.petId = raw.petId.trim().slice(0, 80)
   if (Number.isFinite(raw.intervalMinutes)) out.intervalMinutes = clamp(Math.round(raw.intervalMinutes), 1, 1440)
-  if (typeof raw.sendScreenshot === 'boolean') out.sendScreenshot = raw.sendScreenshot
+  if (typeof raw.sendScreenshot === 'boolean' && raw.captureMode === undefined) {
+    // 旧配置兼容：以前只有一个「发送屏幕截图」总开关。关着就当从不发，开着当每次都发
+    out.captureMode = raw.sendScreenshot ? 'always' : 'never'
+  }
+  if (raw.captureMode === 'never' || raw.captureMode === 'manual' || raw.captureMode === 'always') out.captureMode = raw.captureMode
   if (Number.isFinite(raw.maxWidth)) out.maxWidth = clamp(Math.round(raw.maxWidth), 320, 3840)
   if (Number.isFinite(raw.jpegQuality)) out.jpegQuality = clamp(Math.round(raw.jpegQuality), 30, 95)
+  if (Number.isFinite(raw.activeStartHour)) out.activeStartHour = clamp(Math.round(raw.activeStartHour), 0, 23)
+  if (Number.isFinite(raw.activeEndHour)) out.activeEndHour = clamp(Math.round(raw.activeEndHour), 0, 24)
+  if (Number.isFinite(raw.dailyLimit)) out.dailyLimit = clamp(Math.round(raw.dailyLimit), 0, 500)
+  if (typeof raw.skipUnchanged === 'boolean') out.skipUnchanged = raw.skipUnchanged
+  if (Number.isFinite(raw.unchangedCooldownMinutes)) {
+    out.unchangedCooldownMinutes = clamp(Math.round(raw.unchangedCooldownMinutes), 10, 1440)
+  }
+  if (raw.triggerRule === 'time' || raw.triggerRule === 'change') out.triggerRule = raw.triggerRule
+  else if (typeof raw.skipUnchanged === 'boolean') out.triggerRule = raw.skipUnchanged ? 'change' : 'time'
+  if (raw.callMode === 'minimal' || raw.callMode === 'chat') out.callMode = raw.callMode
+  if (typeof raw.persona === 'string' && raw.persona.trim() !== '') out.persona = raw.persona.trim().slice(0, 2000)
+  if (typeof raw.minimalPrompt === 'string' && raw.minimalPrompt.trim() !== '') {
+    out.minimalPrompt = raw.minimalPrompt.trim().slice(0, 2000)
+  }
   if (typeof raw.rememberObservations === 'boolean') out.rememberObservations = raw.rememberObservations
   if (typeof raw.saveLocally === 'boolean') out.saveLocally = raw.saveLocally
   if (typeof raw.saveComment === 'boolean') out.saveComment = raw.saveComment
@@ -146,6 +187,8 @@ export function apply(ctx) {
   let busy = false
   let lastAutoAt = Date.now()
   let lastResult = null
+  // 最近一次极简通道的失败原因：宿主日志不一定能落到文件里，留在内存里供设置页 / 排查查看
+  let lastMinimalError = ''
 
   const log = (level, message) => {
     try {
@@ -179,6 +222,44 @@ export function apply(ctx) {
   const archiveDir = path.join(dataDir, 'archive')
   const archiveImagesDir = path.join(archiveDir, 'images')
   const archiveFile = path.join(archiveDir, 'history.jsonl')
+  const statePath = path.join(dataDir, 'state.json')
+
+  // 用量统计单独存，不依赖归档（saveLocally 关掉时也能算准今日次数）
+  const readState = async () => {
+    try {
+      const raw = await readFile(statePath, 'utf8')
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''))
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+    } catch {
+      return {}
+    }
+  }
+
+  const writeState = async (next) => {
+    try {
+      await mkdir(dataDir, { recursive: true })
+      const temp = statePath + '.tmp'
+      await writeFile(temp, JSON.stringify(next), 'utf8')
+      await rename(temp, statePath)
+    } catch {
+      // 统计写不进去不影响偷看本身
+    }
+  }
+
+  const todayKey = (now) => {
+    const date = now || new Date()
+    return date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0')
+  }
+
+  // start === end 或 start === 0 / end === 24 之外的情形都按区间算，支持跨夜（如 22 点到次日 6 点）
+  const inActiveWindow = (config, now) => {
+    const hour = (now || new Date()).getHours()
+    const start = config.activeStartHour
+    const end = config.activeEndHour
+    if (start === end) return true
+    if (start < end) return hour >= start && hour < end
+    return hour >= start || hour < end
+  }
 
   const archiveNameOf = (at) => {
     const date = new Date(at)
@@ -312,10 +393,10 @@ export function apply(ctx) {
     return { exists: true, sleeping }
   }
 
-  const capture = async (config) => {
+  const capture = async (config, withShot) => {
     const stamp = process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
     const infoFile = path.join(os.tmpdir(), 'dsh-pet-look-' + stamp + '.json')
-    const jpegFile = config.sendScreenshot ? path.join(os.tmpdir(), 'dsh-pet-look-' + stamp + '.jpg') : ''
+    const jpegFile = withShot ? path.join(os.tmpdir(), 'dsh-pet-look-' + stamp + '.jpg') : ''
     const args = [
       '-NoProfile',
       '-NonInteractive',
@@ -381,8 +462,130 @@ export function apply(ctx) {
     }
   }
 
+  // ---- 极简通道 ----
+  // 自己调 ctx.llm，不经过 dsh-pet 的 /chat，所以天然不带历史、表情包清单、动作清单；
+  // 生成的句子再用 /broadcast 投喂进气泡，与桌宠平时说话走同一个叶子。
+  // 任何一环不可用时返回空/抛错，由 runOnce 整轮回落到 /chat，保证功能不会因为宿主差异而消失。
+  const minimalReady = () => {
+    try {
+      const llm = ctx.llm
+      const model = ctx.agentDefaultModel
+      return Boolean(llm && typeof llm.stream === 'function' && model && typeof model.currentSelection === 'function')
+    } catch {
+      return false
+    }
+  }
+
+  // 软取可选服务：DSH 的 ctx 是严格 getter，读未 inject 的服务会抛；
+// ctx.get(name, false) 缺失时返回 undefined 而不是异常。
+  const optionalService = (name) => {
+    try {
+      const get = ctx.get
+      if (typeof get === 'function') return get.call(ctx, name, false)
+      return ctx[name]
+    } catch {
+      return undefined
+    }
+  }
+
+  const attachmentService = () => {
+    const service = optionalService('attachments')
+    return service && typeof service.saveImages === 'function' ? service : null
+  }
+
+  // 把 base64 交给宿主附件服务落盘，换回图片块需要的引用；服务缺失或失败就返回 null（走纯文字）
+  const saveShotRef = async (base64) => {
+    const service = attachmentService()
+    if (!service) return null
+    try {
+      const bytes = new Uint8Array(Buffer.from(base64, 'base64'))
+      const refs = await service.saveImages([{ data: bytes, mediaType: 'image/jpeg' }])
+      const ref = Array.isArray(refs) ? refs[0] : null
+      return ref && ref.attachmentId ? ref : null
+    } catch (error) {
+      log('warn', '截图交给附件服务失败：' + String((error && error.message) || error))
+      return null
+    }
+  }
+
+  // 只有模型自己声明支持 "off" 时才传 reasoningEffort：
+  // 无 reasoning 元数据的模型显式传 effort 会被 dsh-llm 判 UNSUPPORTED_REASONING_EFFORT，
+  // 请求发不出去、折叠成空流，表现就是「模型没有返回文本」（deepseek-flash 只吐 reasoning-delta 正是这个坑）。
+  const supportsReasoningOff = async (llm, provider, model) => {
+    try {
+      if (!llm || typeof llm.resolveModelInfo !== 'function') return false
+      const info = await llm.resolveModelInfo(provider, model)
+      return Boolean(info && info.reasoning && Array.isArray(info.reasoning.efforts) && info.reasoning.efforts.some((e) => e && e.id === 'off'))
+    } catch {
+      return false
+    }
+  }
+
+  // 收流里的正文：主路径是 {type:'text'}；再兜一层 text-delta 形态，避免换了适配器就哑掉
+  const collectText = (chunk, current) => {
+    if (!chunk || typeof chunk !== 'object') return current
+    if (chunk.type === 'text' && typeof chunk.text === 'string') return current + chunk.text
+    if (chunk.type === 'text-delta') {
+      if (typeof chunk.text === 'string') return current + chunk.text
+      if (typeof chunk.delta === 'string') return current + chunk.delta
+    }
+    return current
+  }
+
+  const generateMinimal = async (config, shot) => {
+    const llm = ctx.llm
+    const selection = ctx.agentDefaultModel.currentSelection()
+    if (!selection || !selection.provider || !selection.model) throw new Error('当前对话没有选择模型')
+    const content = [{ type: 'text', text: renderPrompt(config.minimalPrompt, shot.app, shot.title) }]
+    if (shot.jpeg) {
+      const ref = await saveShotRef(shot.jpeg)
+      // 图片块排在文本块之后：先给情境，再给像素
+      if (ref) content.push({ type: 'image', attachment: ref })
+      else log('warn', '附件服务不可用，这一轮只发文字')
+    }
+    const options = {
+      provider: selection.provider,
+      model: selection.model,
+      // 调用身份 / 性质与 dsh-pet 自己的辅助调用同口径：代理据此不再按 system 指纹另开会话
+      sessionId: 'dsh-pet-look',
+      purpose: 'pet-look',
+      messages: [{ role: 'user', content, source: { kind: 'user' } }],
+      system: config.persona,
+      temperature: 1,
+      // 关掉深度思考：评论一句不需要推理，开着只会把 token 花在 reasoning 上还不给正文
+      ...((await supportsReasoningOff(llm, selection.provider, selection.model)) ? { reasoningEffort: 'off' } : {}),
+      signal: AbortSignal.timeout(60_000),
+    }
+    let text = ''
+    for await (const chunk of llm.stream(options)) {
+      text = collectText(chunk, text)
+    }
+    text = text.trim()
+    if (text === '') throw new Error('模型没有返回文本')
+    return text
+  }
+
+  // 第三方投喂端点：只写气泡、不生成。返回空串表示成功，否则是失败原因。
+  const sayInBubble = async (petBase, petId, text) => {
+    try {
+      const response = await fetch(petBase + '/broadcast?pet=' + encodeURIComponent(petId) + '&surface=any', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text, duration: 15000, anim: false }),
+        signal: AbortSignal.timeout(10_000),
+      })
+      const body = await response.json().catch(() => null)
+      if (body && body.ok === true) return ''
+      return String((body && (body.message || body.reason)) || 'HTTP ' + response.status)
+    } catch (error) {
+      return String((error && error.message) || error)
+    }
+  }
+
   const runOnce = async (config, trigger) => {
     if (busy) return { ok: false, message: '上一轮还没结束' }
+    // 手动（右键菜单 / 设置页「现在看一次」）不受时段、上限、变化检测约束，点了就看
+    const manual = trigger === 'manual' || trigger === 'menu'
     busy = true
     try {
       const origin = originOf()
@@ -392,32 +595,100 @@ export function apply(ctx) {
       if (!state.exists) return { ok: false, message: '找不到桌宠「' + config.petId + '」，在设置页换一只已存在的就好' }
       if (state.sleeping) return { ok: false, skipped: 'sleeping', message: '桌宠在睡觉，这一轮跳过' }
 
-      const shot = await capture(config)
+      // 自动轮次的第一道闸：不满足就直接返回，连抓屏都不做
+      const usage = await readState()
+      const day = todayKey()
+      const usedToday = usage.day === day ? Number(usage.autoCount) || 0 : 0
+      if (!manual) {
+        if (!inActiveWindow(config)) {
+          return {
+            ok: false,
+            skipped: 'outside-hours',
+            message: '现在不在活跃时段（' + config.activeStartHour + ':00–' + config.activeEndHour + ':00），这一轮跳过',
+          }
+        }
+        if (config.dailyLimit > 0 && usedToday >= config.dailyLimit) {
+          return { ok: false, skipped: 'daily-limit', message: '今天的自动评论到上限了（' + config.dailyLimit + ' 次），明天再聊' }
+        }
+      }
+
+      // 截图只在配置允许的时机发生：manual 模式下自动轮次只拿应用名和标题，几乎不花图片 token
+      const withShot = config.captureMode === 'always' || (config.captureMode === 'manual' && manual)
+      const shot = await capture(config, withShot)
       if (config.skipApps.some((app) => app.toLowerCase() === (shot.app || '').toLowerCase())) {
         return { ok: false, skipped: 'blocked-app', message: '前台是受保护的应用（' + shot.app + '），这一轮跳过' }
       }
 
+      // 自动轮次的第二道闸：按「触发逻辑」决定要不要说
+      //   time   —— 到点就说，不管窗口有没有变
+      //   change —— 同一个应用同一个窗口标题就不说，除非已经超过冷却时间
+      const windowKey = String(shot.app || '') + '|' + String(shot.title || '')
+      if (!manual && config.triggerRule === 'change') {
+        const lastSeenAt = Number(usage.lastAt) || 0
+        const cooled = Date.now() - lastSeenAt >= config.unchangedCooldownMinutes * 60 * 1000
+        if (usage.lastKey === windowKey && !cooled) {
+          return {
+            ok: false,
+            skipped: 'unchanged',
+            message: '还是「' + (shot.app || '未知应用') + '」这个窗口，内容没变，这轮不重复说',
+          }
+        }
+      }
+
       const prompt = renderPrompt(config.prompt, shot.app, shot.title)
-      let result = null
-      if (shot.jpeg) {
-        result = await postChat(petBase, config.petId, prompt, { mediaType: 'image/jpeg', data: shot.jpeg })
-        if (result.ok !== true) log('warn', '带图评论失败（' + String(result.reason || 'unknown') + '），改用纯文字重试')
+      let answerText = ''
+      let via = 'chat'
+      // 极简通道：自己调 ctx.llm + /broadcast 写气泡，不带历史 / 表情包清单 / 动作清单。
+      // 任何一步不可用（没 llm、没模型、投喂被拒）都整轮回落到原来的 /chat，不让功能消失。
+      if (config.callMode === 'minimal' && minimalReady()) {
+        try {
+          answerText = await generateMinimal(config, shot)
+          const bubbleError = await sayInBubble(petBase, config.petId, answerText)
+          if (bubbleError) {
+            lastMinimalError = '气泡投喂失败：' + bubbleError
+            log('warn', '气泡投喂失败（' + bubbleError + '），改用 /chat')
+            answerText = ''
+          } else {
+            via = 'minimal'
+            lastMinimalError = ''
+          }
+        } catch (error) {
+          lastMinimalError = String((error && error.message) || error)
+          log('warn', '极简调用失败（' + lastMinimalError + '），回落 /chat')
+          answerText = ''
+        }
       }
-      if (!result || result.ok !== true) {
-        result = await postChat(petBase, config.petId, textFallback(shot.app, shot.title), null)
+      if (answerText === '') {
+        let result = null
+        if (shot.jpeg) {
+          result = await postChat(petBase, config.petId, prompt, { mediaType: 'image/jpeg', data: shot.jpeg })
+          if (result.ok !== true) log('warn', '带图评论失败（' + String(result.reason || 'unknown') + '），改用纯文字重试')
+        }
+        if (!result || result.ok !== true) {
+          result = await postChat(petBase, config.petId, textFallback(shot.app, shot.title), null)
+        }
+        if (result.ok !== true) {
+          return { ok: false, message: '桌宠没有回复：' + String(result.message || result.reason || '未知原因') }
+        }
+        answerText = String(result.text || '')
       }
-      if (result.ok !== true) {
-        return { ok: false, message: '桌宠没有回复：' + String(result.message || result.reason || '未知原因') }
-      }
-      if (!config.rememberObservations) await forgetRound(petBase, config.petId, prompt)
+      // 只有走 /chat 的那一轮才在 dsh-pet 的记忆里留了痕迹，需要按配置清掉；极简通道不写记忆
+      if (via === 'chat' && !config.rememberObservations) await forgetRound(petBase, config.petId, prompt)
+      // 真调过一次模型才记账；手动不占每日自动额度，但会刷新「上次看到的窗口」
+      await writeState({
+        day,
+        autoCount: manual ? usedToday : usedToday + 1,
+        lastKey: windowKey,
+        lastAt: Date.now(),
+      })
       if (config.saveLocally) {
         try {
-          await saveArchive(config, shot, String(result.text || ''), trigger)
+          await saveArchive(config, shot, answerText, trigger)
         } catch (error) {
           log('warn', '保存本地记录失败：' + String((error && error.message) || error))
         }
       }
-      const answer = { ok: true, text: String(result.text || ''), app: shot.app, title: shot.title, at: Date.now(), trigger }
+      const answer = { ok: true, text: answerText, app: shot.app, title: shot.title, at: Date.now(), trigger, via }
       lastResult = answer
       log('info', '已评论 [' + shot.app + '] ' + answer.text)
       return answer
@@ -453,7 +724,19 @@ export function apply(ctx) {
         return
       }
       if (rest === '/status' && req.method === 'GET') {
-        sendJson(res, 200, { ok: true, busy, lastResult })
+        const usage = await readState()
+        const day = todayKey()
+        const usedToday = usage.day === day ? Number(usage.autoCount) || 0 : 0
+        sendJson(res, 200, {
+          ok: true,
+          busy,
+          lastResult,
+          today: usedToday,
+          day,
+          // 能力探测：设置页据此显示「极简通道可用 / 只能走对话」
+          capabilities: { llm: minimalReady(), attachment: Boolean(attachmentService()) },
+          lastMinimalError,
+        })
         return
       }
       // 设置页的「宠物」下拉：把 dsh-pet 的 /state 转成一份 id 列表。
@@ -470,6 +753,39 @@ export function apply(ctx) {
         } catch (error) {
           sendJson(res, 200, { ok: false, pets: [], message: String((error && error.message) || error) })
         }
+        return
+      }
+      if (rest === '/probe-llm' && req.method === 'POST') {
+        // 诊断用：用最简 options 跑一次流，把真实 chunk 类型回出来。
+        // 纯文本、无图、无历史，用来区分「流参数不对」还是「图片块的问题」。
+        const out = { ok: false, selection: null, types: [], text: '', error: '' }
+        try {
+          const llm = ctx.llm
+          const selection = ctx.agentDefaultModel.currentSelection()
+          out.selection = selection || null
+          if (!llm || typeof llm.stream !== 'function') throw new Error('没有 llm.stream')
+          const off = await supportsReasoningOff(llm, selection.provider, selection.model)
+          out.reasoningOff = off
+          const options = {
+            provider: selection.provider,
+            model: selection.model,
+            sessionId: 'dsh-pet-look',
+            messages: [{ role: 'user', content: [{ type: 'text', text: '回一句：收到。' }], source: { kind: 'user' } }],
+            system: '你只回一句话，不超过 10 个字。',
+            temperature: 1,
+            ...(off ? { reasoningEffort: 'off' } : {}),
+            signal: AbortSignal.timeout(45_000),
+          }
+          for await (const chunk of llm.stream(options)) {
+            const kind = chunk && typeof chunk === 'object' ? String(chunk.type || chunk.kind || typeof chunk) : String(chunk)
+            if (out.types.length < 12) out.types.push(kind)
+            out.text = collectText(chunk, out.text)
+          }
+          out.ok = out.text.trim() !== ''
+        } catch (error) {
+          out.error = String((error && error.message) || error)
+        }
+        sendJson(res, 200, out)
         return
       }
       if (rest === '/archive' && req.method === 'GET') {

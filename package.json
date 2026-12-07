@@ -1,6 +1,6 @@
 {
   "name": "dsh-pet-look",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "Lets dsh-pet peek at your active screen on a fixed interval and comment on what you are doing.",
   "license": "MIT",
@@ -32,7 +32,9 @@
     "icon.svg"
   ],
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
       "immediately": true,
