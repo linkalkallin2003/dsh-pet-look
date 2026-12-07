@@ -1,0 +1,14 @@
+# 依赖
+node_modules/
+
+# 本地改动时留下的备份（不是源码）
+*.bak-*
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+
+# 本机数据
+archive/

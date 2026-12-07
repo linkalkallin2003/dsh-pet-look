@@ -1,0 +1,2 @@
+# 统一用 LF：这个包要在 macOS/Linux 上也能被读（虽然抓屏只在 Windows 生效）
+* text=auto eol=lf

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "桌宠偷看",
+    "description": "定时看一眼当前活动窗口所在的屏幕，让 dsh-pet 用自己的口吻评论你正在干什么；设置就在「设置 → 桌宠偷看」里。",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Pet peek",
+    "description": "Periodically lets dsh-pet look at the active screen and comment on what you are doing. Configure it under Settings > Pet peek.",
+    "detail": "docs/DETAIL.md"
+  }
+}
