@@ -63,6 +63,8 @@ const DEFAULTS = Object.freeze({
   callMode: 'minimal',
   persona: DEFAULT_PERSONA,
   minimalPrompt: DEFAULT_MINIMAL_PROMPT,
+  // 极简通道带几条历史评论（0 = 不带，最省）。带历史能接上前几次的话，但每条都要花 token
+  historyRounds: 0,
   rememberObservations: false,
   saveLocally: false,
   saveComment: true,
@@ -104,6 +106,7 @@ function normalizeConfig(raw) {
   if (typeof raw.minimalPrompt === 'string' && raw.minimalPrompt.trim() !== '') {
     out.minimalPrompt = raw.minimalPrompt.trim().slice(0, 2000)
   }
+  if (Number.isFinite(raw.historyRounds)) out.historyRounds = clamp(Math.round(raw.historyRounds), 0, 20)
   if (typeof raw.rememberObservations === 'boolean') out.rememberObservations = raw.rememberObservations
   if (typeof raw.saveLocally === 'boolean') out.saveLocally = raw.saveLocally
   if (typeof raw.saveComment === 'boolean') out.saveComment = raw.saveComment
@@ -189,6 +192,8 @@ export function apply(ctx) {
   let lastResult = null
   // 最近一次极简通道的失败原因：宿主日志不一定能落到文件里，留在内存里供设置页 / 排查查看
   let lastMinimalError = ''
+  // 上一轮实际带了几条历史（诊断用，设置页/排查能确认「带历史」是否真的生效）
+  let lastHistoryCount = 0
 
   const log = (level, message) => {
     try {
@@ -532,7 +537,7 @@ export function apply(ctx) {
     return current
   }
 
-  const generateMinimal = async (config, shot) => {
+  const generateMinimal = async (config, shot, history) => {
     const llm = ctx.llm
     const selection = ctx.agentDefaultModel.currentSelection()
     if (!selection || !selection.provider || !selection.model) throw new Error('当前对话没有选择模型')
@@ -543,13 +548,29 @@ export function apply(ctx) {
       if (ref) content.push({ type: 'image', attachment: ref })
       else log('warn', '附件服务不可用，这一轮只发文字')
     }
+    // 历史：只回放「当时看的是什么 + 当时说了什么」，不带截图也不带完整旧提示，控制成本
+    const messages = []
+    for (const item of Array.isArray(history) ? history : []) {
+      if (!item || typeof item.text !== 'string' || item.text === '') continue
+      messages.push({
+        role: 'user',
+        content: [{ type: 'text', text: '前台是 ' + (item.app || '未知') + '，窗口标题「' + (item.title || '') + '」' }],
+        source: { kind: 'user' },
+      })
+      messages.push({
+        role: 'assistant',
+        content: [{ type: 'text', text: item.text }],
+        source: { provider: selection.provider, model: selection.model },
+      })
+    }
+    messages.push({ role: 'user', content, source: { kind: 'user' } })
     const options = {
       provider: selection.provider,
       model: selection.model,
       // 调用身份 / 性质与 dsh-pet 自己的辅助调用同口径：代理据此不再按 system 指纹另开会话
       sessionId: 'dsh-pet-look',
       purpose: 'pet-look',
-      messages: [{ role: 'user', content, source: { kind: 'user' } }],
+      messages,
       system: config.persona,
       temperature: 1,
       // 关掉深度思考：评论一句不需要推理，开着只会把 token 花在 reasoning 上还不给正文
@@ -599,6 +620,10 @@ export function apply(ctx) {
       const usage = await readState()
       const day = todayKey()
       const usedToday = usage.day === day ? Number(usage.autoCount) || 0 : 0
+      // 只回放最近 N 条「看过什么 + 说了什么」，给极简通道一点上下文；0 条时完全不带
+      const history =
+        config.historyRounds > 0 && Array.isArray(usage.recent) ? usage.recent.slice(-config.historyRounds) : []
+      lastHistoryCount = history.length
       if (!manual) {
         if (!inActiveWindow(config)) {
           return {
@@ -642,7 +667,7 @@ export function apply(ctx) {
       // 任何一步不可用（没 llm、没模型、投喂被拒）都整轮回落到原来的 /chat，不让功能消失。
       if (config.callMode === 'minimal' && minimalReady()) {
         try {
-          answerText = await generateMinimal(config, shot)
+          answerText = await generateMinimal(config, shot, history)
           const bubbleError = await sayInBubble(petBase, config.petId, answerText)
           if (bubbleError) {
             lastMinimalError = '气泡投喂失败：' + bubbleError
@@ -675,11 +700,17 @@ export function apply(ctx) {
       // 只有走 /chat 的那一轮才在 dsh-pet 的记忆里留了痕迹，需要按配置清掉；极简通道不写记忆
       if (via === 'chat' && !config.rememberObservations) await forgetRound(petBase, config.petId, prompt)
       // 真调过一次模型才记账；手动不占每日自动额度，但会刷新「上次看到的窗口」
+      // recent 保留最近 20 条，供「带几条历史」回放；只存文本与窗口信息，不留截图
+      const prevRecent = Array.isArray(usage.recent) ? usage.recent : []
+      const recent = prevRecent
+        .concat([{ t: Date.now(), app: shot.app, title: shot.title, text: answerText.slice(0, 200) }])
+        .slice(-20)
       await writeState({
         day,
         autoCount: manual ? usedToday : usedToday + 1,
         lastKey: windowKey,
         lastAt: Date.now(),
+        recent,
       })
       if (config.saveLocally) {
         try {
@@ -736,6 +767,7 @@ export function apply(ctx) {
           // 能力探测：设置页据此显示「极简通道可用 / 只能走对话」
           capabilities: { llm: minimalReady(), attachment: Boolean(attachmentService()) },
           lastMinimalError,
+          lastHistoryCount,
         })
         return
       }
