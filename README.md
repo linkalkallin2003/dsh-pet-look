@@ -17,7 +17,7 @@
 ### 方式一：下载后一键装（推荐）
 
 ```powershell
-git clone https://github.com/USER/dsh-pet-look.git
+git clone https://github.com/linkalkallin2003/dsh-pet-look.git
 cd dsh-pet-look
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
@@ -124,11 +124,6 @@ $DSH_HOME/dsh-pet-look/
 - 依赖 dsh-pet 的 `/chat`、`/state`、`/config`、`/menu/*`、`/broadcast` 接口和固定路由前缀 `/dsh-pet-7340`，dsh-pet 大版本升级后请回归一次
 - 极简通道依赖宿主的 `llm` 与 `agentDefaultModel` 服务；拿不到时会在设置页提示并自动回落到 `/chat`
 - 带图时还需要宿主的 `attachments` 服务把截图换成引用，缺失时该轮只发文字（带图轮次会回落 `/chat`）
-
-## 发布前还要补
-
-- `package.json` 的 `repository` 字段（现在留空，指向你的仓库）
-- 如要上架社区插件库：确认仓库打了 `dsh-plugin` topic，README 有此文件，`keywords` 已含 `dsh-plugin`
 
 ## License
 

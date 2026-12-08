@@ -5,6 +5,14 @@
   "description": "Lets dsh-pet peek at your active screen on a fixed interval and comment on what you are doing.",
   "license": "MIT",
   "author": "Linkal Kallin",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/linkalkallin2003/dsh-pet-look.git"
+  },
+  "homepage": "https://github.com/linkalkallin2003/dsh-pet-look#readme",
+  "bugs": {
+    "url": "https://github.com/linkalkallin2003/dsh-pet-look/issues"
+  },
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",
@@ -29,7 +37,8 @@
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
-    "icon.svg"
+    "icon.svg",
+    "install.ps1"
   ],
   "dsh": {
     "bundle": {
