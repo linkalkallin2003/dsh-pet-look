@@ -12,24 +12,47 @@
 
 ## 安装
 
-把本目录链接进目标 profile，然后重启 DSH。以 `desktop` profile 为例，编辑 `~/.dsh/profiles/desktop/package.json`：
+前提：DSH 里已经装了 dsh-pet，并且**启动过一次**（让它初始化 profile）。
+
+### 方式一：下载后一键装（推荐）
+
+```powershell
+git clone https://github.com/USER/dsh-pet-look.git
+cd dsh-pet-look
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+脚本会自己找 `dsh.cmd`，执行 `dsh plugin --profile desktop add link:当前目录`，再把 `dsh-pet-look` 补进 profile 的 `dsh.profile.bundles`。**完成后重启 DSH**。
+
+- 换 profile：`.\install.ps1 -Profile 你的profile名`
+- 找不到 `dsh.cmd`：`.\install.ps1 -DshCli "…\resources\runtime\cli\bin\dsh.cmd"`
+
+用 `link:` 安装等于"插件就是这个文件夹"，之后 `git pull` + 重启 DSH 就完成升级。
+
+没有 git 也可以：下载 zip 解压，在解压出来的目录里跑同一条命令。
+
+### 方式二：手动
+
+```powershell
+& "…\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add "link:D:\path\to\dsh-pet-look"
+```
+
+`dsh plugin add` 只装依赖，不一定改 bundles，装完检查 `~/.dsh/profiles/desktop/package.json`：
 
 ```jsonc
 {
   "dependencies": {
-    "dsh-pet-look": "link:/绝对路径/dsh-pet-look"
+    "dsh-pet-look": "link:D:/path/to/dsh-pet-look"
   },
   "dsh": {
     "profile": {
-      "bundles": ["...", "dsh-pet-look"]   // 加进 bundles
+      "bundles": ["...", "dsh-pet-look"]   // 必须有
     }
   }
 }
 ```
 
-改完 `npm install`（或让 DSH 自己装一次依赖），再重启 DSH。
-
-> 不同 DSH 版本的插件安装命令不一样，如果你的版本有 `dsh plugin` 子命令，优先用它，上面的手写配置是它内部做的事。
+没有 `dsh plugin` 子命令的老版本，手改上面这段、再让 DSH 自己装一次依赖，效果一样。
 
 ## 用法
 
