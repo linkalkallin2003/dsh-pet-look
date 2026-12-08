@@ -125,6 +125,14 @@ $DSH_HOME/dsh-pet-look/
 - 极简通道依赖宿主的 `llm` 与 `agentDefaultModel` 服务；拿不到时会在设置页提示并自动回落到 `/chat`
 - 带图时还需要宿主的 `attachments` 服务把截图换成引用，缺失时该轮只发文字（带图轮次会回落 `/chat`）
 
+## 致谢
+
+本插件不实现任何宠物行为——看屏幕之后说话的，是 [@PC2005-cloud](https://github.com/PC2005-cloud) 写的 [dsh-pet](https://github.com/PC2005-cloud/dsh-pet)。
+
+谢谢作者把菜单、气泡、对话这些接口开放出来，第三方才能在不改动 dsh-pet 一行代码的前提下接进去；也谢谢那一百余个动画，让"桌宠偷看"有了表情。
+
+dsh-pet 的动画素材版权归其作者所有，本项目不包含、也不分发这些素材。
+
 ## License
 
 MIT（见 `LICENSE`）。
