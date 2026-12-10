@@ -1,6 +1,6 @@
 {
   "name": "dsh-pet-look",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "type": "module",
   "description": "Lets dsh-pet peek at your active screen on a fixed interval and comment on what you are doing.",
   "license": "MIT",
